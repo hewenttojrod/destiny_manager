@@ -1,3 +1,5 @@
 from django.contrib import admin
 
-# Register your models here.
+from .manifest.models import manifest
+
+admin.site.register(manifest)
