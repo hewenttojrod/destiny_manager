@@ -5,6 +5,7 @@ All functions are directly callable from python_shell.sh, e.g.:
     ingest_manifest()
 """
 
+import json
 import logging
 import os
 import sqlite3

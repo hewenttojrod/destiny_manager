@@ -270,6 +270,7 @@ def _get_armor_item_hashes() -> frozenset[int]:
         Manifest.objects.filter(
             table="DestinyInventoryItemDefinition",
             data__equippingBlock__equipmentSlotTypeHash__in=slot_list,
+            data__itemSubType__gt=0,
         ).values_list("hash_id", flat=True)
     )
 
@@ -350,6 +351,7 @@ def _sync_armor_piece(
         ).first()
     )
     mdata: dict = manifest_row.data if manifest_row else {}
+
     display = mdata.get("displayProperties", {})
     equip_block = mdata.get("equippingBlock", {})
     invest_stats = mdata.get("investmentStats", [])
@@ -817,8 +819,10 @@ def get_slot_definitions() -> list[dict]:
 def get_stat_definitions() -> list[dict]:
     """Get the 6 core armor stat definitions from DestinyStatDefinition.
 
-    Filters to only the stats that appear on armor pieces (Super, Health,
-    Grenade, Melee, Class, Weapons) and returns them in a consistent order.
+    Bungie's manifest contains duplicate stat definitions with the same name
+    but different hashes (e.g., one set for armor, one for general stats).
+    To pick the correct hashes, we cross-reference with actual armor pieces
+    in the database to find which stat hashes appear in current_stats.
     """
     from ..manifest.models import manifest as Manifest
 
@@ -827,37 +831,51 @@ def get_stat_definitions() -> list[dict]:
         "Super", "Health", "Grenade", "Melee", "Class", "Weapons",
     ]
 
-    # Fetch only stat defs that have a non-empty display name
-    qs = Manifest.objects.filter(
-        table="DestinyStatDefinition",
-    ).exclude(
-        name__exact="",
-    )
 
-    # Build a lookup by display name
-    by_name: dict[str, Manifest] = {}
-    for r in qs:
+    # Build a mapping of stat_name -> list of (hash_id, manifest_row)
+    # from ALL DestinyStatDefinition rows
+    name_to_rows: dict[str, list] = {}
+    for r in Manifest.objects.filter(table="DestinyStatDefinition").exclude(name__exact=""):
         data = r.data or {}
         display = data.get("displayProperties", {})
         name = r.name or display.get("name", "")
         if name:
-            by_name[name] = r
+            name_to_rows.setdefault(name, []).append(r)
 
-    # Return in canonical order, falling back to any remaining named stats
+    # Find which hashes actually appear on armor pieces by sampling
+    # current_stats keys from the database
+    from ..armor.models import armor_piece
+    sample_hashes: set[str] = set()
+    for piece in armor_piece.objects.filter(is_deleted=False).values_list("current_stats", flat=True)[:50]:
+        if isinstance(piece, dict):
+            sample_hashes.update(piece.keys())
+
+    # For each stat name, pick the hash that appears in actual armor data
     result: list[dict] = []
-    seen_hashes: set[int] = set()
     for target_name in _STAT_DISPLAY_ORDER:
-        row = by_name.get(target_name)
-        if row and row.hash_id not in seen_hashes:
-            data = row.data or {}
-            display = data.get("displayProperties", {})
-            abbrev = display.get("abbreviation") or (target_name[:3].upper() if target_name else "?")
-            result.append({
-                "stat_hash": row.hash_id,
-                "stat_name": target_name,
-                "stat_abbrev": abbrev,
-            })
-            seen_hashes.add(row.hash_id)
+        rows = name_to_rows.get(target_name, [])
+        if not rows:
+            continue
+
+        # Prefer the row whose hash_id appears in real armor current_stats
+        matched_row = None
+        for row in rows:
+            if str(row.hash_id) in sample_hashes:
+                matched_row = row
+                break
+
+        # Fall back to first row if no match found
+        if not matched_row:
+            matched_row = rows[0]
+
+        data = matched_row.data or {}
+        display = data.get("displayProperties", {})
+        abbrev = display.get("abbreviation") or (target_name[:3].upper() if target_name else "?")
+        result.append({
+            "stat_hash": matched_row.hash_id,
+            "stat_name": target_name,
+            "stat_abbrev": abbrev,
+        })
 
     return result
 
